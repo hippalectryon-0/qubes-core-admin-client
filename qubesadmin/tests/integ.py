@@ -45,14 +45,25 @@ asyncio client (QubesOS/qubes-issues#4719).
 All the calls share one qubesadmin app, which is not thread-safe: do not run
 several of them at the same time. A cancelled call, for example on a test
 timeout, stops waiting, but its thread runs until the qubesadmin call ends.
+A cancelled ``run_for_stdio()`` or ``run_service_for_stdio()`` also kills
+its processes.
 """
 
 import asyncio
+import functools
 import logging
 import os
+import shlex
+import subprocess
 import time
 import typing
-from collections.abc import AsyncIterator, Awaitable, Iterable, Mapping
+from collections.abc import (
+    AsyncIterator,
+    Awaitable,
+    Callable,
+    Iterable,
+    Mapping,
+)
 
 import pytest
 import pytest_asyncio
@@ -74,6 +85,7 @@ import qubesadmin.vm
 VMPREFIX = "test-inst-"
 
 _T = typing.TypeVar("_T")
+_P = typing.ParamSpec("_P")
 
 
 def _wrap(value: object) -> object:
@@ -97,6 +109,18 @@ def _unwrap(value: object) -> object:
     return value.vm if isinstance(value, AsyncVM) else value
 
 
+def _vmshell_input(vm: qubesadmin.vm.QubesVM, command: str) -> bytes:
+    """The qubes.VMShell input running *command* like qubes-core-admin's
+    ``vm.run()``: exec'd ``$SHELL -c``, so the command reads all of stdin
+    and holds the only copy of the pipes (its EOF reaches the caller).
+    Windows qubes get *command* as is."""
+    if vm.features.check_with_template("os", "Linux") == "Windows":
+        return (command.rstrip("\n") + "& exit\n").encode()
+    return (
+        'exec "${SHELL:-/bin/sh}" -c ' + shlex.quote(command) + "; exit\n"
+    ).encode()
+
+
 class AsyncVM:
     """A :py:class:`qubesadmin.vm.QubesVM` whose waiting calls are
     coroutines. Other attributes are those of the wrapped :py:attr:`vm`,
@@ -116,7 +140,6 @@ class AsyncVM:
 
     #: blocking qubesadmin methods, and what to use instead
     _BLOCKING = {
-        "run": "run_for_stdio()",
         "run_with_args": "run_for_stdio()",
     }
 
@@ -143,6 +166,61 @@ class AsyncVM:
         """Shut the qube down, see :py:meth:`qubesadmin.vm.QubesVM.shutdown`"""
         await asyncio.to_thread(self.vm.shutdown, force=force, wait=wait)
 
+    async def run_service_for_stdio(
+        self, service: str, input: bytes | None = None, **kwargs: object
+    ) -> tuple[bytes, bytes]:
+        # pylint: disable=redefined-builtin
+        """Call a qrexec service, return (stdout, stderr); raise
+        :py:class:`subprocess.CalledProcessError` if it fails"""
+        proc = await self.run_service(service, **kwargs)
+        return await proc.checked_communicate(service, input)
+
+    @staticmethod
+    def _run_kwargs(kwargs: dict[str, object]) -> dict[str, object]:
+        """*kwargs* for run_service(): autostart=False by default"""
+        # a test must not hide a qube that died by starting it again
+        kwargs.setdefault("autostart", False)
+        return kwargs
+
+    async def run_service(
+        self, service: str, **kwargs: object
+    ) -> "AsyncProcess":
+        """Call a qrexec service; return an :py:class:`AsyncProcess`. The
+        arguments are those of :py:meth:`qubesadmin.vm.QubesVM.run_service`
+        (but a halted qube is not started unless *autostart* is given, as
+        in qubes-core-admin; stdin, stdout and stderr are pipes unless
+        given, unlike in qubes-core-admin)."""
+        return await AsyncProcess.start(
+            self.vm.run_service, service, **self._run_kwargs(kwargs)
+        )
+
+    async def run(
+        self, command: str, user: str | None = None, **kwargs: object
+    ) -> "AsyncProcess":
+        """Run the shell *command* in the qube, like qubes-core-admin's
+        ``vm.run()``; return an :py:class:`AsyncProcess`, its stdin free for
+        the command. As for :py:meth:`run_service`, stdin, stdout and
+        stderr are pipes unless given (``stdout=None`` to inherit it). The
+        command goes on the qrexec-client command line: it must be shorter
+        than 128 KiB."""
+
+        def prepare() -> subprocess.Popen[bytes]:
+            service = "qubes.VMShell"
+            options: dict[str, object] = {"user": user}
+            # like qubesadmin.vm.QubesVM.run()
+            if user == "root" and self.vm.features.check_with_template(
+                "supported-rpc.qubes.VMRootExec", False
+            ):
+                service = "qubes.VMRootShell"
+                options = {}
+            # sent before stdin
+            options["prefix_data"] = _vmshell_input(self.vm, command)
+            return self.vm.run_service(
+                service, **options, **self._run_kwargs(kwargs)
+            )
+
+        return await AsyncProcess.start(prepare)
+
     async def run_for_stdio(
         self,
         command: str,
@@ -151,11 +229,12 @@ class AsyncVM:
         **kwargs: object,
     ) -> tuple[bytes, bytes]:
         # pylint: disable=redefined-builtin
-        """Run *command* in the qube, return (stdout, stderr); raise
-        :py:class:`subprocess.CalledProcessError` if it fails"""
-        return await asyncio.to_thread(
-            self.vm.run, command, user=user, input=input, **kwargs
-        )
+        """Run the shell *command* in the qube (see :py:meth:`run`), return
+        (stdout, stderr); raise :py:class:`subprocess.CalledProcessError`
+        if it fails"""
+
+        proc = await self.run(command, user=user, **kwargs)
+        return await proc.checked_communicate(command, input)
 
 
 class AsyncVMCollection:
@@ -175,6 +254,209 @@ class AsyncVMCollection:
         self, name: str | AsyncVM | qubesadmin.vm.QubesVM
     ) -> AsyncVM:
         return AsyncVM(self._domains()[str(name)])
+
+
+def _discard(popen: subprocess.Popen[bytes]) -> None:
+    """Kill the process of *popen*, close its pipes, reap it"""
+    popen.kill()
+    for pipe in (popen.stdin, popen.stdout, popen.stderr):
+        if pipe is not None:
+            try:
+                pipe.close()
+            except OSError:  # unflushed data
+                pass
+    popen.wait()
+
+
+class AsyncProcess:
+    """A :py:class:`subprocess.Popen` used like an
+    :py:class:`asyncio.subprocess.Process`: :py:attr:`stdin` is an
+    :py:class:`asyncio.StreamWriter`, :py:attr:`stdout` and
+    :py:attr:`stderr` are :py:class:`asyncio.StreamReader` (or None, as
+    the pipes of the process)."""
+
+    popen: subprocess.Popen[bytes]
+    stdin: asyncio.StreamWriter | None
+    stdout: asyncio.StreamReader | None
+    stderr: asyncio.StreamReader | None
+    _transports: list[asyncio.BaseTransport]
+
+    def __init__(self, popen: subprocess.Popen[bytes]) -> None:
+        self.popen = popen
+        self.stdin = self.stdout = self.stderr = None
+        self._transports = []
+
+    @classmethod
+    async def start(
+        cls,
+        func: Callable[_P, subprocess.Popen[bytes]],
+        *args: _P.args,
+        **kwargs: _P.kwargs,
+    ) -> "AsyncProcess":
+        """Call *func* (giving a :py:class:`subprocess.Popen`) in a thread,
+        and :py:meth:`adopt` its process. If cancelled, the process is
+        killed."""
+        # not a task: nothing cancels it, so the callback below gets the
+        # process
+        future = asyncio.get_running_loop().run_in_executor(
+            None, functools.partial(func, *args, **kwargs)
+        )
+        try:
+            popen = await asyncio.shield(future)
+        except asyncio.CancelledError:
+
+            def discard_started(
+                started: asyncio.Future[subprocess.Popen[bytes]],
+            ) -> None:
+                if not started.cancelled() and started.exception() is None:
+                    _discard(started.result())
+
+            future.add_done_callback(discard_started)
+            raise
+        return await cls.adopt(popen)
+
+    @classmethod
+    async def adopt(cls, popen: subprocess.Popen[bytes]) -> "AsyncProcess":
+        """Make an :py:class:`AsyncProcess` of *popen*, on the running loop.
+        If that fails (or is cancelled), the process is killed."""
+        self = cls(popen)
+        try:
+            await self._connect()
+        except BaseException:
+            self._close_transports()
+            _discard(popen)
+            raise
+        return self
+
+    async def _connect(self) -> None:
+        """Put asyncio streams on the pipes of the process"""
+        loop = asyncio.get_running_loop()
+        for name in ("stdout", "stderr"):
+            pipe = getattr(self.popen, name)
+            if pipe is not None:
+                reader = asyncio.StreamReader()
+                transport, _ = await loop.connect_read_pipe(
+                    functools.partial(asyncio.StreamReaderProtocol, reader),
+                    pipe,
+                )
+                self._transports.append(transport)
+                setattr(self, name, reader)
+        if self.popen.stdin is not None:
+            # qubesadmin may have written prefix data to it
+            self.popen.stdin.flush()
+            # a protocol with a reader, for StreamWriter.wait_closed()
+            write_transport, protocol = await loop.connect_write_pipe(
+                lambda: asyncio.StreamReaderProtocol(asyncio.StreamReader()),
+                self.popen.stdin,
+            )
+            self._transports.append(write_transport)
+            self.stdin = asyncio.StreamWriter(
+                write_transport, protocol, None, loop
+            )
+
+    def _close_transports(self) -> None:
+        """Close the streams of the pipes now (also before EOF, dropping
+        unsent input)"""
+        for transport in self._transports:
+            if not isinstance(transport, asyncio.WriteTransport):
+                transport.close()
+            # close() would wait to send the buffer; abort() fails once closed
+            elif (
+                not transport.is_closing() or transport.get_write_buffer_size()
+            ):
+                transport.abort()
+
+    @property
+    def returncode(self) -> int | None:
+        """The exit code, None while it runs"""
+        return self.popen.poll()
+
+    async def wait(self) -> int:
+        """Wait for the process to end (not for its pipes to close), return
+        its exit code. Not in a thread: cancelling the wait stops it."""
+        pidfd_open = getattr(os, "pidfd_open", None)
+        pidfd = None
+        if pidfd_open is not None and self.popen.poll() is None:
+            try:
+                # pylint: disable-next=not-callable
+                pidfd = pidfd_open(self.popen.pid)
+            except OSError:  # reaped meanwhile
+                pass
+        if pidfd is not None:
+            loop = asyncio.get_running_loop()
+            exited = loop.create_future()
+
+            def set_exited() -> None:
+                if not exited.done():
+                    exited.set_result(None)
+
+            loop.add_reader(pidfd, set_exited)
+            try:
+                await exited
+            finally:
+                loop.remove_reader(pidfd)
+                os.close(pidfd)
+        while self.popen.poll() is None:  # without pidfd
+            await asyncio.sleep(0.1)
+        return self.popen.wait()
+
+    async def communicate(
+        self, input: bytes | None = None
+    ) -> tuple[bytes, bytes]:
+        # pylint: disable=redefined-builtin
+        """Send *input*, close stdin, read stdout and stderr until EOF, wait
+        for the process to end; return (stdout, stderr)"""
+
+        async def feed() -> None:
+            if self.stdin is None:
+                return
+            try:
+                if input:
+                    self.stdin.write(input)
+                    await self.stdin.drain()
+                self.stdin.close()
+                await self.stdin.wait_closed()
+            except (BrokenPipeError, ConnectionResetError):
+                pass  # the process does not read it all
+
+        async def read(stream: asyncio.StreamReader | None) -> bytes | None:
+            return None if stream is None else await stream.read()
+
+        _, stdout, stderr = await asyncio.gather(
+            feed(), read(self.stdout), read(self.stderr)
+        )
+        await self.wait()
+        # None only for a pipe not asked for, as in asyncio's communicate()
+        return typing.cast(tuple[bytes, bytes], (stdout, stderr))
+
+    async def checked_communicate(
+        self, cmd: str, input: bytes | None = None
+    ) -> tuple[bytes, bytes]:
+        # pylint: disable=redefined-builtin
+        """:py:meth:`communicate`; raise
+        :py:class:`subprocess.CalledProcessError` (for *cmd*) if the
+        process fails. If cancelled, the process is killed (and its pipes
+        closed: a child of it may still hold them)."""
+        try:
+            stdout, stderr = await self.communicate(input)
+        except BaseException:
+            self.kill()
+            self._close_transports()
+            await self.wait()
+            raise
+        if self.returncode:
+            raise subprocess.CalledProcessError(
+                self.returncode, cmd, stdout, stderr
+            )
+        return stdout, stderr
+
+    def terminate(self) -> None:
+        """Terminate the process"""
+        self.popen.terminate()
+
+    def kill(self) -> None:
+        """Kill the process"""
+        self.popen.kill()
 
 
 class _NewVMOptions(typing.TypedDict, total=False):

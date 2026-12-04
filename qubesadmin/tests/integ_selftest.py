@@ -18,10 +18,13 @@
 """Tests of qubesadmin.tests.integ"""
 
 import asyncio
+import contextlib
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import typing
 from collections.abc import Callable, Iterable, Mapping
 
@@ -29,6 +32,7 @@ import qubesadmin
 import qubesadmin.app
 import qubesadmin.exc
 import qubesadmin.tests
+import qubesadmin.vm
 from qubesadmin.tests import integ
 
 
@@ -182,19 +186,6 @@ class TC_00_AsyncQubes(qubesadmin.tests.QubesTestCase):
         self.assertIsInstance(vm.template, integ.AsyncVM)
         vm.template = self.async_app.domains["test-tpl"]
         self.assertAllCalled()
-
-    def test_003_run_for_stdio(self) -> None:
-        """run_for_stdio() runs the command through qubes.VMShell"""
-        self.expect_list()
-        self.app.expected_service_calls[("test-vm", "qubes.VMShell")] = b"out"
-        self.app.expected_calls[
-            ("test-vm", "admin.vm.feature.CheckWithTemplate", "os", None)
-        ] = b"2\x00QubesFeatureNotFoundError\x00\x00Feature not set\x00"
-        vm = self.async_app.domains["test-vm"]
-        stdout, _ = asyncio.run(vm.run_for_stdio("echo out"))
-        self.assertEqual(stdout, b"out")
-        self.assertEqual(self.app.service_calls[0][0], "test-vm")
-        self.assertEqual(self.app.service_calls[0][1], "qubes.VMShell")
 
     def test_004_add_new_vm(self) -> None:
         """add_new_vm() is a coroutine giving an AsyncVM"""
@@ -615,14 +606,368 @@ class TC_40_AddedByTest(qubesadmin.tests.QubesTestCase):
             )
 
 
-class TC_50_AsyncVMMethods(qubesadmin.tests.QubesTestCase):
-    """blocking qubesadmin methods are not reachable"""
+class ShellVM(FakeVM):
+    """A qube whose run_service() runs the shell locally, and records how"""
 
-    def test_000_run_blocked(self) -> None:
-        """vm.run() points to run_for_stdio()"""
+    def __init__(
+        self, name: str, root_exec: bool = False, os_name: str = "Linux"
+    ) -> None:
+        super().__init__(name)
+        self.calls: list[tuple[str, object]] = []
+        self.prefixes: list[bytes | None] = []
+        self.features = self
+        self.root_exec = root_exec
+        self.os_name = os_name
+
+    def check_with_template(self, feature: str, default: object) -> object:
+        """The features, as qubesadmin features"""
+        if feature == "supported-rpc.qubes.VMRootExec":
+            return self.root_exec
+        if feature == "os":
+            return self.os_name
+        return default
+
+    def run_service(
+        self,
+        service: str,
+        prefix_data: bytes | None = None,
+        **kwargs: typing.Any,
+    ) -> subprocess.Popen[bytes]:
+        """Run bash with *prefix_data* then stdin as its input"""
+        self.calls.append((service, kwargs.get("user")))
+        # pylint: disable=consider-using-with
+        proc = subprocess.Popen(
+            ["bash"],
+            stdin=subprocess.PIPE,
+            stdout=kwargs.pop("stdout", subprocess.PIPE),
+            stderr=kwargs.pop("stderr", subprocess.PIPE),
+            # a shell without startup files
+            env={"PATH": os.environ["PATH"], "SHELL": "/bin/sh"},
+        )
+        self.prefixes.append(prefix_data)
+        if prefix_data:
+            assert proc.stdin is not None
+            # like qubesadmin for dom0: written to stdin, not flushed
+            proc.stdin.write(prefix_data)
+        return proc
+
+
+class TC_50_AsyncVMMethods(qubesadmin.tests.QubesTestCase):
+    """the asyncio methods of AsyncVM"""
+
+    def test_000_run_with_args_blocked(self) -> None:
+        """vm.run_with_args() points to run_for_stdio()"""
         vm = integ.AsyncVM(as_vm(FakeVM("test-vm")))
         with self.assertRaisesRegex(AttributeError, "run_for_stdio"):
-            vm.run("true")  # pylint: disable=not-callable
+            vm.run_with_args("true")  # pylint: disable=not-callable
+
+    def test_001_run_streams(self) -> None:
+        """vm.run() gives a process with asyncio streams, the command sent
+        before the stdin data"""
+        vm = ShellVM("test-vm")
+
+        async def run() -> tuple[bytes, int]:
+            proc = await integ.AsyncVM(as_vm(vm)).run(
+                "read line; echo got $line"
+            )
+            assert proc.stdin is not None and proc.stdout is not None
+            proc.stdin.write(b"data\n")
+            await proc.stdin.drain()
+            proc.stdin.close()
+            stdout = await proc.stdout.read()
+            return stdout, await proc.wait()
+
+        stdout, returncode = asyncio.run(run())
+        self.assertEqual(stdout, b"got data\n")
+        self.assertEqual(returncode, 0)
+        self.assertEqual(vm.calls, [("qubes.VMShell", None)])
+
+    def test_002_communicate(self) -> None:
+        """communicate() sends the input, gives the output and exit code"""
+        vm = ShellVM("test-vm")
+
+        async def run() -> tuple[tuple[bytes, bytes], int | None]:
+            proc = await integ.AsyncVM(as_vm(vm)).run(
+                "cat; echo err >&2; exit 3"
+            )
+            return await proc.communicate(b"x" * 100000), proc.returncode
+
+        (stdout, stderr), returncode = asyncio.run(run())
+        self.assertEqual(stdout, b"x" * 100000)
+        self.assertEqual(stderr, b"err\n")
+        self.assertEqual(returncode, 3)
+
+    def test_003_root(self) -> None:
+        """user="root" uses qubes.VMRootShell when the qube has it"""
+        vm = ShellVM("test-vm", root_exec=True)
+
+        async def run() -> None:
+            proc = await integ.AsyncVM(as_vm(vm)).run("true", user="root")
+            await proc.communicate()
+
+        asyncio.run(run())
+        self.assertEqual(vm.calls, [("qubes.VMRootShell", None)])
+        vm = ShellVM("test-vm")
+        asyncio.run(run())
+        self.assertEqual(vm.calls, [("qubes.VMShell", "root")])
+
+    def test_004_multiline(self) -> None:
+        """a command of several lines does not read its own end, and a last
+        blank line is fine"""
+        vm = ShellVM("test-vm")
+
+        async def run() -> tuple[bytes, bytes]:
+            proc = await integ.AsyncVM(as_vm(vm)).run("cat\necho $?\n   \n")
+            return await proc.communicate(b"in")
+
+        self.assertEqual(asyncio.run(run()), (b"in0\n", b""))
+
+    def test_005_eof(self) -> None:
+        """the caller gets EOF when the command closes stdout, while it
+        still runs"""
+        vm = ShellVM("test-vm")
+
+        async def run() -> bytes:
+            proc = await integ.AsyncVM(as_vm(vm)).run(
+                "echo x; exec >&-; exec sleep 5"
+            )
+            assert proc.stdout is not None
+            stdout = await asyncio.wait_for(proc.stdout.read(), timeout=3)
+            proc.kill()
+            await proc.communicate()
+            return stdout
+
+        self.assertEqual(asyncio.run(run()), b"x\n")
+
+    def test_006_run_for_stdio(self) -> None:
+        """run_for_stdio() runs a command of several lines with input, and
+        gives the command itself in the error"""
+        vm = integ.AsyncVM(as_vm(ShellVM("test-vm")))
+        command = "cat\necho $?\n"
+        self.assertEqual(
+            asyncio.run(vm.run_for_stdio(command, input=b"in")), (b"in0\n", b"")
+        )
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            asyncio.run(vm.run_for_stdio("exit 4"))
+        self.assertEqual(ctx.exception.cmd, "exit 4")
+        self.assertEqual(ctx.exception.returncode, 4)
+
+    def test_007_windows(self) -> None:
+        """the command is passed as is to a Windows qube"""
+        shell_vm = ShellVM("test-vm", os_name="Windows")
+        # the fake shell is not cmd.exe: only what is sent matters
+        with contextlib.suppress(subprocess.CalledProcessError):
+            asyncio.run(
+                integ.AsyncVM(as_vm(shell_vm)).run_for_stdio("dir\nver")
+            )
+        self.assertEqual(shell_vm.prefixes, [b"dir\nver& exit\n"])
+
+    def test_008_run_service_no_stdin(self) -> None:
+        """run_service() with only stdout piped"""
+
+        class EchoVM(FakeVM):
+            """run_service() runs echo"""
+
+            @staticmethod
+            def run_service(
+                service: str, **kwargs: typing.Any
+            ) -> subprocess.Popen[bytes]:
+                """Run echo, with the pipes asked for"""
+                kwargs.pop("autostart")
+                # pylint: disable=consider-using-with
+                return subprocess.Popen(["echo", service], **kwargs)
+
+        async def run() -> tuple[tuple[bytes, bytes], int | None]:
+            proc = await integ.AsyncVM(as_vm(EchoVM("test-vm"))).run_service(
+                "test.Echo", stdin=subprocess.DEVNULL, stdout=subprocess.PIPE
+            )
+            self.assertIsNone(proc.stdin)
+            self.assertIsNone(proc.stderr)
+            return await proc.communicate(), proc.returncode
+
+        self.assertEqual(asyncio.run(run()), ((b"test.Echo\n", None), 0))
+
+    def test_009_wait_cancelled(self) -> None:
+        """a timed-out wait() does not keep waiting in a thread"""
+        vm = ShellVM("test-vm")
+
+        async def run() -> tuple[tuple[bytes, bytes], int | None]:
+            proc = await integ.AsyncVM(as_vm(vm)).run("exec sleep 5")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(proc.wait(), timeout=0.3)
+            proc.kill()
+            return await proc.communicate(), proc.returncode
+
+        start = time.monotonic()
+        self.assertEqual(asyncio.run(run())[1], -9)
+        self.assertLess(time.monotonic() - start, 3)
+
+    def test_010_cancelled_for_stdio(self) -> None:
+        """the process of a cancelled run_for_stdio() is killed"""
+        vm = ShellVM("test-vm")
+        procs: list[subprocess.Popen[bytes]] = []
+        run_service = vm.run_service
+
+        def recorded(
+            *args: typing.Any, **kwargs: typing.Any
+        ) -> subprocess.Popen[bytes]:
+            procs.append(run_service(*args, **kwargs))
+            return procs[-1]
+
+        vm.run_service = recorded  # type: ignore[method-assign]
+
+        async def run() -> None:
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(
+                    integ.AsyncVM(as_vm(vm)).run_for_stdio("exec sleep 5"), 0.3
+                )
+
+        asyncio.run(run())
+        self.assertEqual(procs[0].poll(), -9)
+
+    def test_011_run_service_for_stdio(self) -> None:
+        """run_service_for_stdio() gives the output, and the service name in
+        the error"""
+        vm = integ.AsyncVM(as_vm(ShellVM("test-vm")))
+        self.assertEqual(
+            asyncio.run(vm.run_service_for_stdio("test.Sh", input=b"echo hi")),
+            (b"hi\n", b""),
+        )
+        with self.assertRaises(subprocess.CalledProcessError) as ctx:
+            asyncio.run(vm.run_service_for_stdio("test.Sh", input=b"exit 2"))
+        self.assertEqual(ctx.exception.cmd, "test.Sh")
+
+    def test_012_cancelled_while_starting(self) -> None:
+        """a call cancelled while qubesadmin starts the process (and the
+        qube) does not leave the process running"""
+        vm = ShellVM("test-vm")
+        procs: list[subprocess.Popen[bytes]] = []
+        run_service = vm.run_service
+
+        def slow(
+            *args: typing.Any, **kwargs: typing.Any
+        ) -> subprocess.Popen[bytes]:
+            time.sleep(0.5)
+            procs.append(run_service(*args, **kwargs))
+            return procs[-1]
+
+        vm.run_service = slow  # type: ignore[method-assign]
+
+        async def run() -> None:
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(
+                    integ.AsyncVM(as_vm(vm)).run_for_stdio("exec sleep 30"), 0.1
+                )
+
+        asyncio.run(run())  # waits for the thread
+        self.assertEqual(procs[0].poll(), -9)
+
+    def test_013_cancelled_with_child(self) -> None:
+        """a cancelled call returns at once, also when a child of the killed
+        process holds its pipes"""
+        vm = integ.AsyncVM(as_vm(ShellVM("test-vm")))
+
+        async def run() -> None:
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(vm.run_for_stdio("sleep 3 & wait"), 0.3)
+
+        start = time.monotonic()
+        asyncio.run(run())
+        self.assertLess(time.monotonic() - start, 2)
+
+    def test_014_qubesadmin_vm(self) -> None:
+        """run() gives qubesadmin the command for qubes.VMShell"""
+        app = qubesadmin.tests.QubesTest()
+        assert app.expected_calls is not None
+        app.expected_calls[
+            ("test-vm", "admin.vm.feature.CheckWithTemplate", "os", None)
+        ] = b"2\x00QubesFeatureNotFoundError\x00\x00Feature not set\x00"
+        calls = []
+
+        def run_service(
+            dest: str, service: str, **kwargs: typing.Any
+        ) -> subprocess.Popen[bytes]:
+            calls.append(
+                (
+                    dest,
+                    service,
+                    kwargs.pop("prefix_data"),
+                    kwargs.pop("autostart"),
+                )
+            )
+            # pylint: disable=consider-using-with
+            return subprocess.Popen(["true"], **kwargs)
+
+        app.run_service = run_service
+        vm = integ.AsyncVM(qubesadmin.vm.QubesVM(app, "test-vm"))
+
+        async def run() -> None:
+            proc = await vm.run("echo 'x'")
+            await proc.communicate()
+
+        asyncio.run(run())
+        expected = (
+            b'exec "${SHELL:-/bin/sh}" -c '
+            + shlex.quote("echo 'x'").encode()
+            + b"; exit\n"
+        )
+        self.assertEqual(calls, [("test-vm", "qubes.VMShell", expected, False)])
+
+    def test_015_cancelled_with_input(self) -> None:
+        """a cancelled call drops its unsent input, also when a child holds
+        stdin"""
+        vm = integ.AsyncVM(as_vm(ShellVM("test-vm")))
+
+        async def run() -> int:
+            proc = await vm.run("exec 3<&0; sleep 3 <&3 & exec 3<&-; wait")
+            with self.assertRaises(TimeoutError):
+                await asyncio.wait_for(
+                    proc.checked_communicate("x", b"x" * 1000000), 0.3
+                )
+            assert proc.stdin is not None
+            return proc.stdin.transport.get_write_buffer_size()
+
+        self.assertEqual(asyncio.run(run()), 0)
+
+    def test_016_no_autostart(self) -> None:
+        """run() and run_service() default to autostart=False"""
+
+        class RecordingVM(FakeVM):
+            """run_service() records its autostart"""
+
+            def __init__(self, name: str) -> None:
+                super().__init__(name)
+                self.autostart: list[object] = []
+                self.features = self
+
+            @staticmethod
+            def check_with_template(_feature: str, default: object) -> object:
+                """No features"""
+                return default
+
+            def run_service(
+                self, _service: str, **kwargs: object
+            ) -> subprocess.Popen[bytes]:
+                """Record autostart, run true"""
+                self.autostart.append(kwargs.pop("autostart", "unset"))
+                # pylint: disable=consider-using-with
+                return subprocess.Popen(["true"], stdin=subprocess.PIPE)
+
+        vm = RecordingVM("test-vm")
+
+        async def run() -> None:
+            await (await integ.AsyncVM(as_vm(vm)).run("true")).wait()
+            await (
+                await integ.AsyncVM(as_vm(vm)).run_service("test.Service")
+            ).wait()
+            await (
+                await integ.AsyncVM(as_vm(vm)).run_service(
+                    "test.S", autostart=True
+                )
+            ).wait()
+
+        asyncio.run(run())
+        self.assertEqual(vm.autostart, [False, False, True])
 
 
 SAMPLE_TEST = """\
