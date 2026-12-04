@@ -28,7 +28,8 @@ The module provides two fixtures:
 - ``admin_app``: an :py:class:`AsyncQubes` connected to qubesd. After each
   test, it removes the qubes that the test created and the disposables that
   appeared during the test. If the test changed global properties, it
-  restores them and fails the test.
+  restores them and fails the test, unless the test requests the
+  ``allow_global_changes`` fixture.
 - ``make_vm``: a function that creates a test qube. Its name starts with
   :py:data:`VMPREFIX`.
 
@@ -484,7 +485,7 @@ class _NewVMOptions(typing.TypedDict, total=False):
 
 class AsyncQubes:
     """A :py:class:`qubesadmin.Qubes` with coroutines to add and remove
-    qubes"""
+    qubes. Global properties are read and set directly on this object."""
 
     app: qubesadmin.app.QubesBase
     # attributes of the wrapped app
@@ -492,7 +493,20 @@ class AsyncQubes:
     pools: qubesadmin.base.WrapperObjectsCollection[qubesadmin.storage.Pool]
 
     def __init__(self, app: qubesadmin.app.QubesBase | None = None) -> None:
-        self.app = qubesadmin.Qubes() if app is None else app
+        object.__setattr__(
+            self, "app", qubesadmin.Qubes() if app is None else app
+        )
+
+    def __getattr__(self, name: str) -> typing.Any:
+        if name == "run_service":
+            raise AttributeError(
+                "run_service would block the event loop, use"
+                " vm.run_service() or vm.run_service_for_stdio()"
+            )
+        return _wrap(getattr(self.app, name))
+
+    def __setattr__(self, name: str, value: object) -> None:
+        setattr(self.app, name, _unwrap(value))
 
     @property
     def domains(self) -> AsyncVMCollection:
@@ -647,7 +661,22 @@ async def remove_test_vms(app: AsyncQubes) -> None:
             and (_template_name(vm) or "").startswith(VMPREFIX)
         ]
 
-    await remove_vms(app, await asyncio.to_thread(select))
+    vms = await asyncio.to_thread(select)
+    names = {vm.name for vm in vms}
+    # a killed test may have left one: the qube cannot be removed then
+    used = [
+        "{} is {}".format(prop, value)
+        for prop, (value, _) in (
+            await asyncio.to_thread(global_properties, app.app)
+        ).items()
+        if value in names
+    ]
+    if used:
+        raise RuntimeError(
+            "global properties use test qubes ({}): set them back, for example"
+            " with qubes-prefs".format(", ".join(used))
+        )
+    await remove_vms(app, vms)
 
 
 # the value of a property that could not be read
@@ -737,11 +766,12 @@ async def finish_test(
     app: AsyncQubes,
     before: dict[str, bool],
     saved: Mapping[str, tuple[object, bool | None]],
+    allow_changes: bool = False,
 ) -> list[str]:
     """Clean up after a test: restore the global properties *saved* before
     it, then remove the qubes it added (*before*: :py:func:`list_vms`
     before it). Return the problems found, as strings; changed properties
-    are a problem."""
+    are a problem unless *allow_changes*."""
     problems: list[str] = []
     try:
         changed, errors = await asyncio.to_thread(
@@ -752,7 +782,7 @@ async def finish_test(
     problems.extend(
         "cannot restore global properties: {}".format(e) for e in errors
     )
-    if changed:
+    if changed and not allow_changes:
         problems.append(
             "the test changed global properties (restored now): {}".format(
                 ", ".join(
@@ -804,22 +834,33 @@ async def _admin_app_session() -> AsyncIterator[AsyncQubes]:
             pass
 
 
+@pytest.fixture
+def allow_global_changes() -> None:
+    """Request it in a test that changes global properties on purpose:
+    they are still restored after it, without failing it"""
+
+
 @pytest_asyncio.fixture(loop_scope="session")
 async def admin_app(
-    _admin_app_session: AsyncQubes,
+    _admin_app_session: AsyncQubes, request: pytest.FixtureRequest
 ) -> AsyncIterator[AsyncQubes]:
     """:py:class:`AsyncQubes` on the running qubesd.
 
     After the test, the global properties must be as before (they are
-    restored if not), and the qubes it added are removed. dom0 features
-    are not checked.
+    restored if not, see ``allow_global_changes``), and the qubes it
+    added are removed. dom0 features are not checked.
     """
     # pylint: disable=redefined-outer-name
     app = _admin_app_session
     before = await asyncio.to_thread(list_vms, app.app)
     saved = await asyncio.to_thread(global_properties, app.app)
     yield app
-    problems = await finish_test(app, before, saved)
+    problems = await finish_test(
+        app,
+        before,
+        saved,
+        allow_changes="allow_global_changes" in request.fixturenames,
+    )
     if problems:
         pytest.fail("\n".join(problems))
 
@@ -841,6 +882,9 @@ def make_vm(admin_app: AsyncQubes) -> MakeVM:
         vm = await admin_app.add_new_vm(
             cls, VMPREFIX + name, label, template=template
         )
+        # keep its dom0 logs (guid, qrexec, console) after its removal,
+        # for failed tests; also for the DispVMs based on it
+        vm.features["no-logs-cleanup"] = True
         for prop, value in props.items():
             setattr(vm, prop, value)
         return vm

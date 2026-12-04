@@ -325,6 +325,42 @@ class TC_10_RemoveVMs(qubesadmin.tests.QubesTestCase):
         self.assertEqual(integ._remove_vms(as_app(app), [as_vm(disp)]), [])
 
 
+class TC_15_RemoveTestVMs(qubesadmin.tests.QubesTestCase):
+    """remove_test_vms(), at the start of a session"""
+
+    def test_000_global_property_uses_test_qube(self) -> None:
+        """a global property left on a test qube stops the run, with the
+        property named"""
+
+        class Domains(list):
+            """A list of qubes with qubesadmin's clear_cache()"""
+
+            def clear_cache(self) -> None:
+                """Nothing to clear"""
+
+        class QApp:
+            """A qubesadmin app with a leftover test qube"""
+
+            domains = Domains([FakeVM("test-inst-vm1"), FakeVM("sys-net")])
+
+        orig = integ.global_properties, integ.remove_vms
+        integ.global_properties = lambda app: {
+            "clockvm": ("test-inst-vm1", False),
+            "default_netvm": ("sys-firewall", False),
+        }
+        # must not be reached
+        integ.remove_vms = None  # type: ignore[assignment]
+        try:
+            with self.assertRaisesRegex(
+                RuntimeError, "clockvm is test-inst-vm1"
+            ):
+                asyncio.run(
+                    integ.remove_test_vms(integ.AsyncQubes(as_app(QApp())))
+                )
+        finally:
+            integ.global_properties, integ.remove_vms = orig
+
+
 class TC_20_FinishTest(qubesadmin.tests.QubesTestCase):
     """global_properties() and finish_test()"""
 
@@ -427,6 +463,7 @@ class TC_21_FinishTestFake(qubesadmin.tests.QubesTestCase):
             ],
             tuple[dict[str, tuple[object, object]], list[str]],
         ],
+        allow_changes: bool = False,
     ) -> tuple[list[str], list[str]]:
         """Run finish_test() with *restore* as restore_global_properties();
         return (problems, removed qubes)"""
@@ -462,11 +499,22 @@ class TC_21_FinishTestFake(qubesadmin.tests.QubesTestCase):
         )
         try:
             problems = asyncio.run(
-                integ.finish_test(typing.cast(integ.AsyncQubes, App()), {}, {})
+                integ.finish_test(
+                    typing.cast(integ.AsyncQubes, App()), {}, {}, allow_changes
+                )
             )
         finally:
             integ.restore_global_properties, integ.remove_vms = orig
         return problems, removed
+
+    def test_000_allowed_changes(self) -> None:
+        """with allow_changes, restored properties are not a problem"""
+        problems, removed = self.run_finish(
+            lambda app, saved: ({"default_dispvm": ("a", "b")}, []),
+            allow_changes=True,
+        )
+        self.assertEqual(problems, [])
+        self.assertEqual(removed, ["test-inst-a"])
 
     def test_001_restore_fails(self) -> None:
         """when restoring fails, the qubes are still removed"""
@@ -1014,6 +1062,7 @@ class FakeApp:
     async def add_new_vm(self, cls, name, label, template):
         vm = FakeVM()
         vm.args = (cls, name, label, template)
+        vm.features = {}
         return vm
 
 @pytest.fixture
@@ -1025,6 +1074,7 @@ async def test_make_vm(make_vm):
     vm = await make_vm("vm", template="tpl", netvm=None)
     assert vm.args == ("AppVM", "test-inst-vm", "red", "tpl")
     assert vm.netvm is None
+    assert vm.features == {"no-logs-cleanup": True}
 """
 
 
@@ -1066,7 +1116,12 @@ from conftest import APP
 
 @pytest.mark.asyncio(loop_scope="session")
 async def test_000_changed(admin_app):
-    admin_app.app.default_kernel = "6.2"
+    admin_app.default_kernel = "6.2"
+
+@pytest.mark.asyncio(loop_scope="session")
+async def test_001_allowed(admin_app, allow_global_changes):
+    assert admin_app.default_kernel == "6.1"
+    admin_app.default_kernel = "6.2"
 
 def test_002_restored():
     assert APP.default_kernel == "6.1"
@@ -1103,7 +1158,8 @@ class TC_60_Fixtures(qubesadmin.tests.QubesTestCase):
             )
 
     def test_000_make_vm(self) -> None:
-        """make_vm adds the prefix, passes the template, sets properties"""
+        """make_vm adds the prefix, passes the template, sets properties, and
+        keeps the logs of the qube"""
         proc = self.run_pytest(
             {
                 "conftest.py": "pytest_plugins = ['qubesadmin.tests.integ']\n",
@@ -1114,8 +1170,8 @@ class TC_60_Fixtures(qubesadmin.tests.QubesTestCase):
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
 
     def test_001_admin_app(self) -> None:
-        """admin_app restores changed global properties, and fails the
-        test"""
+        """admin_app restores changed global properties, and fails the test
+        unless it requests allow_global_changes"""
         proc = self.run_pytest(
             {
                 "conftest.py": ADMIN_APP_CONFTEST,
@@ -1125,4 +1181,5 @@ class TC_60_Fixtures(qubesadmin.tests.QubesTestCase):
         )
         self.assertEqual(proc.returncode, 1, proc.stdout + proc.stderr)
         self.assertIn("ERROR test_sample.py::test_000_changed", proc.stdout)
+        self.assertIn("PASSED test_sample.py::test_001_allowed", proc.stdout)
         self.assertIn("PASSED test_sample.py::test_002_restored", proc.stdout)
