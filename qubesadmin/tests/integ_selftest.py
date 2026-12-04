@@ -26,6 +26,7 @@ import sys
 import tempfile
 import time
 import typing
+import unittest.mock
 from collections.abc import Callable, Iterable, Mapping
 
 import qubesadmin
@@ -170,6 +171,10 @@ class TC_00_AsyncQubes(qubesadmin.tests.QubesTestCase):
         vm = self.async_app.domains["test-vm"]
         self.assertIsInstance(vm, integ.AsyncVM)
         self.assertEqual(vm.name, "test-vm")
+        self.assertEqual(str(vm), "test-vm")
+        self.assertIn("test-vm", self.async_app.domains)
+        self.assertIn(vm, self.async_app.domains)
+        self.assertNotIn("no-such-vm", self.async_app.domains)
         with self.assertRaises(KeyError):
             _ = self.async_app.domains["no-such-vm"]
 
@@ -208,6 +213,25 @@ class TC_00_AsyncQubes(qubesadmin.tests.QubesTestCase):
         self.assertIsInstance(vm, integ.AsyncVM)
         self.assertEqual(vm.name, "new-vm")
         self.assertAllCalled()
+
+    def test_005_new_disposable(self) -> None:
+        """new_disposable() wraps a DispVM wrapper of the given template, or
+        of the default one"""
+        dispvm = self.async_app.new_disposable(
+            integ.AsyncVM(as_vm(FakeVM("dvm")))
+        )
+        self.assertIsInstance(dispvm.vm, qubesadmin.vm.DispVMWrapper)
+        # pylint: disable=protected-access
+        self.assertEqual(dispvm.vm._method_dest, "@dispvm:dvm")
+        dispvm = self.async_app.new_disposable()
+        self.assertEqual(dispvm.vm._method_dest, "@dispvm")
+
+    def test_006_fresh_object(self) -> None:
+        """each lookup gives a new qubesadmin object (no stale caches)"""
+        self.expect_list()
+        first = self.async_app.domains["test-vm"]
+        second = self.async_app.domains["test-vm"]
+        self.assertIsNot(first.vm, second.vm)
 
 
 class TC_10_RemoveVMs(qubesadmin.tests.QubesTestCase):
@@ -953,21 +977,31 @@ class TC_50_AsyncVMMethods(qubesadmin.tests.QubesTestCase):
                 # pylint: disable=consider-using-with
                 return subprocess.Popen(["true"], stdin=subprocess.PIPE)
 
-        vm = RecordingVM("test-vm")
+        class RecordingDispVM(RecordingVM):
+            """A new disposable"""
+
+        vm, dispvm = RecordingVM("test-vm"), RecordingDispVM("disp1")
 
         async def run() -> None:
-            await (await integ.AsyncVM(as_vm(vm)).run("true")).wait()
-            await (
-                await integ.AsyncVM(as_vm(vm)).run_service("test.Service")
-            ).wait()
+            for target in (vm, dispvm):
+                await (await integ.AsyncVM(as_vm(target)).run("true")).wait()
+                await (
+                    await integ.AsyncVM(as_vm(target)).run_service(
+                        "test.Service"
+                    )
+                ).wait()
             await (
                 await integ.AsyncVM(as_vm(vm)).run_service(
                     "test.S", autostart=True
                 )
             ).wait()
 
-        asyncio.run(run())
+        with unittest.mock.patch.object(
+            qubesadmin.vm, "DispVMWrapper", RecordingDispVM
+        ):
+            asyncio.run(run())
         self.assertEqual(vm.autostart, [False, False, True])
+        self.assertEqual(dispvm.autostart, ["unset", "unset"])
 
 
 SAMPLE_TEST = """\

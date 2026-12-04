@@ -155,6 +155,9 @@ class AsyncVM:
     def __setattr__(self, name: str, value: object) -> None:
         setattr(self.vm, name, _unwrap(value))
 
+    def __str__(self) -> str:
+        return str(self.vm)
+
     def __repr__(self) -> str:
         return "<AsyncVM {}>".format(self.vm.name)
 
@@ -166,6 +169,11 @@ class AsyncVM:
         """Shut the qube down, see :py:meth:`qubesadmin.vm.QubesVM.shutdown`"""
         await asyncio.to_thread(self.vm.shutdown, force=force, wait=wait)
 
+    async def cleanup(self) -> None:
+        """Remove the disposable after use (only for a disposable of
+        :py:meth:`AsyncQubes.new_disposable`)"""
+        await asyncio.to_thread(self.vm.cleanup)
+
     async def run_service_for_stdio(
         self, service: str, input: bytes | None = None, **kwargs: object
     ) -> tuple[bytes, bytes]:
@@ -175,11 +183,12 @@ class AsyncVM:
         proc = await self.run_service(service, **kwargs)
         return await proc.checked_communicate(service, input)
 
-    @staticmethod
-    def _run_kwargs(kwargs: dict[str, object]) -> dict[str, object]:
-        """*kwargs* for run_service(): autostart=False by default"""
+    def _run_kwargs(self, kwargs: dict[str, object]) -> dict[str, object]:
+        """*kwargs* for run_service(): autostart=False by default, except
+        for a new disposable"""
         # a test must not hide a qube that died by starting it again
-        kwargs.setdefault("autostart", False)
+        if not isinstance(self.vm, qubesadmin.vm.DispVMWrapper):
+            kwargs.setdefault("autostart", False)
         return kwargs
 
     async def run_service(
@@ -253,7 +262,14 @@ class AsyncVMCollection:
     def __getitem__(
         self, name: str | AsyncVM | qubesadmin.vm.QubesVM
     ) -> AsyncVM:
-        return AsyncVM(self._domains()[str(name)])
+        name = str(name)
+        domains = self._domains()
+        # a new object: qubesadmin keeps one per qube, with cached volumes
+        domains.clear_cache(invalidate_name=name)
+        return AsyncVM(domains[name])
+
+    def __contains__(self, name: object) -> bool:
+        return str(name) in self._domains()
 
 
 def _discard(popen: subprocess.Popen[bytes]) -> None:
@@ -482,6 +498,18 @@ class AsyncQubes:
     def domains(self) -> AsyncVMCollection:
         """The qubes, see :py:class:`AsyncVMCollection`"""
         return AsyncVMCollection(self.app)
+
+    def new_disposable(
+        self, appvm: str | AsyncVM | qubesadmin.vm.QubesVM | None = None
+    ) -> AsyncVM:
+        """A new disposable of *appvm* (default: the default disposable
+        template), created when started or first called, see
+        :py:meth:`qubesadmin.vm.DispVM.from_appvm`"""
+        return AsyncVM(
+            qubesadmin.vm.DispVM.from_appvm(
+                self.app, None if appvm is None else str(appvm)
+            )
+        )
 
     async def add_new_vm(
         self,
